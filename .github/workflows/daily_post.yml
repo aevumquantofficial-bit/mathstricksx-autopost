@@ -28,25 +28,18 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install dependencies
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
-          pip install --quiet pillow imageio-ffmpeg
-
-      - name: Upload next Reel (premade queue -> Gemini auto-generate)
+      - name: Upload next Reel
         env:
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           IG_USER_ID: "41249486131331193"
-          TTS_VOICE: "Puck"
         run: python upload.py
 
-      - name: Commit tracking files
+      - name: Commit posted.json
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add posted.json topics_history.json
-          if ! git diff --cached --quiet; then
-            git commit -m "chore: update posted & topic history"
+          if ! git diff --quiet posted.json; then
+            git add posted.json
+            git commit -m "chore: mark video posted"
             git push
           fi
