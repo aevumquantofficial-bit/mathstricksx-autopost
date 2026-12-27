@@ -9,9 +9,12 @@ from pathlib import Path
 
 IG_USER_ID = os.environ.get("IG_USER_ID", "41249486131331193")
 IG_ACCESS_TOKEN = os.environ["IG_ACCESS_TOKEN"]
-VIDEOS_DIR = Path("videos")
-POSTED_FILE = Path("posted.json")
-CAPTIONS_FILE = Path("captions.json")
+BASE_DIR = Path(__file__).resolve().parent
+VIDEOS_DIR = BASE_DIR / "videos"
+POSTED_FILE = BASE_DIR / "posted.json"
+CAPTIONS_FILE = BASE_DIR / "captions.json"
+HISTORY_FILE = BASE_DIR / "topics_history.json"
+GENERATED_DIR = BASE_DIR / "generated"
 
 
 def upload_to_catbox(file_path: Path) -> str:
@@ -50,39 +53,29 @@ def graph_get(endpoint: str, params: dict) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def main():
-    posted = json.loads(POSTED_FILE.read_text(encoding="utf-8")) if POSTED_FILE.exists() else []
-    captions = json.loads(CAPTIONS_FILE.read_text(encoding="utf-8")) if CAPTIONS_FILE.exists() else {}
+def publish_reel(video_path: Path, caption: str, cover_path: Path | None = None) -> tuple[str, str | None]:
+    print(f"Uploading {video_path.name} to catbox.moe...")
+    video_url = upload_to_catbox(video_path)
+    print(f"Video URL: {video_url}")
 
-    all_videos = sorted(p for p in VIDEOS_DIR.glob("*.mp4"))
-    remaining = [p for p in all_videos if p.name not in posted]
+    payload = {
+        "media_type": "REELS",
+        "video_url": video_url,
+        "caption": caption,
+        "share_to_feed": "true",
+        "access_token": IG_ACCESS_TOKEN,
+    }
 
-    if not remaining:
-        print("All videos have already been posted!")
-        return
-
-    video = remaining[0]
-    caption = captions.get(
-        video.name,
-        "Maths shortcut trick! ⚡ Save for exams 📌\n\n#mathstricks #maths #quant #ssc #viralreels",
-    )
-
-    print(f"Uploading {video.name} to catbox.moe...")
-    video_url = upload_to_catbox(video)
-    print(f"Public URL: {video_url}")
+    if cover_path and cover_path.exists():
+        print(f"Uploading cover {cover_path.name} to catbox.moe...")
+        cover_url = upload_to_catbox(cover_path)
+        print(f"Cover URL: {cover_url}")
+        payload["cover_url"] = cover_url
+    else:
+        payload["thumb_offset"] = "2000"
 
     print("Creating Instagram Reel container...")
-    container = graph_post(
-        f"{IG_USER_ID}/media",
-        {
-            "media_type": "REELS",
-            "video_url": video_url,
-            "caption": caption,
-            "share_to_feed": "true",
-            "thumb_offset": "2000",
-            "access_token": IG_ACCESS_TOKEN,
-        },
-    )
+    container = graph_post(f"{IG_USER_ID}/media", payload)
     container_id = container["id"]
     print(f"Container ID: {container_id}")
 
@@ -107,20 +100,65 @@ def main():
         {"creation_id": container_id, "access_token": IG_ACCESS_TOKEN},
     )
     media_id = pub["id"]
-    print(f"Published! Media ID: {media_id}")
-
+    permalink = None
     try:
-        info = graph_get(
-            media_id,
-            {"fields": "id,permalink", "access_token": IG_ACCESS_TOKEN},
-        )
-        print(f"Permalink: {info.get('permalink')}")
+        info = graph_get(media_id, {"fields": "id,permalink", "access_token": IG_ACCESS_TOKEN})
+        permalink = info.get("permalink")
     except Exception as exc:
         print(f"Could not fetch permalink: {exc}")
+    print(f"Published! Media ID: {media_id} | Permalink: {permalink}")
+    return media_id, permalink
 
-    posted.append(video.name)
-    POSTED_FILE.write_text(json.dumps(posted, indent=2) + "\n", encoding="utf-8")
-    print(f"Updated {POSTED_FILE} with {video.name}")
+
+def main():
+    posted = json.loads(POSTED_FILE.read_text(encoding="utf-8")) if POSTED_FILE.exists() else []
+    captions = json.loads(CAPTIONS_FILE.read_text(encoding="utf-8")) if CAPTIONS_FILE.exists() else {}
+    history = json.loads(HISTORY_FILE.read_text(encoding="utf-8")) if HISTORY_FILE.exists() else []
+
+    all_videos = sorted(p for p in VIDEOS_DIR.glob("*.mp4")) if VIDEOS_DIR.exists() else []
+    remaining = [p for p in all_videos if p.name not in posted]
+
+    if remaining:
+        video = remaining[0]
+        caption = captions.get(
+            video.name,
+            "Maths shortcut trick! ⚡ Save for exams 📌\n\n#mathstricks #maths #quant #ssc #viralreels",
+        )
+        media_id, permalink = publish_reel(video, caption, cover_path=None)
+        posted.append(video.name)
+        POSTED_FILE.write_text(json.dumps(posted, indent=2) + "\n", encoding="utf-8")
+        print(f"Updated {POSTED_FILE.name} with {video.name}")
+        return 0
+
+    # All pre-made videos posted -> Auto-generate brand-new unique studio Reel via Gemini!
+    print("All pre-made videos posted! Generating a brand-new unique Reel via Gemini...")
+    if not os.environ.get("GEMINI_API_KEY"):
+        raise RuntimeError("GEMINI_API_KEY is required to auto-generate new Reels.")
+
+    subprocess.run([sys.executable, str(BASE_DIR / "generate_reel.py")], check=True)
+    meta_files = sorted(GENERATED_DIR.glob("*.json"))
+    if not meta_files:
+        raise RuntimeError("generate_reel.py did not produce metadata JSON.")
+
+    meta = json.loads(meta_files[-1].read_text(encoding="utf-8"))
+    video_path = Path(meta["video"])
+    cover_path = Path(meta["cover"])
+    caption = meta["caption"]
+
+    media_id, permalink = publish_reel(video_path, caption, cover_path=cover_path)
+
+    history.append({
+        "topic": meta["topic"],
+        "category": meta["category"],
+        "answer": meta.get("answer"),
+        "source": "gemini_auto",
+        "media_id": media_id,
+        "permalink": permalink,
+        "date": time.strftime("%Y-%m-%d"),
+    })
+    HISTORY_FILE.write_text(json.dumps(history, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"Updated {HISTORY_FILE.name} with new unique topic: {meta['topic']}")
+    return 0
 
 
 if __name__ == "__main__":
